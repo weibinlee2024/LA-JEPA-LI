@@ -101,18 +101,15 @@ class FeatureStore:
 
     def read_obs(self, episode_id: str, camera: str, t: int) -> np.ndarray:
         spec = self.index["episodes"][episode_id]["cameras"][camera]["obs"]
-        array = self._read(spec)
-        return np.array(array[t], dtype=np.float32)
+        return self._read_time(spec, t, np.float32)
 
     def read_future(self, episode_id: str, camera: str, t: int) -> np.ndarray:
         spec = self.index["episodes"][episode_id]["cameras"][camera]["future"]
-        array = self._read(spec)
-        return np.array(array[t], dtype=np.float32)
+        return self._read_time(spec, t, np.float32)
 
     def read_future_mask(self, episode_id: str, t: int) -> np.ndarray:
         spec = self.index["episodes"][episode_id]["future_mask"]
-        array = self._read(spec)
-        return np.array(array[t], dtype=np.uint8)
+        return self._read_time(spec, t, np.uint8)
 
     def length(self, episode_id: str) -> int:
         return int(self.index["episodes"][episode_id]["length"])
@@ -160,3 +157,14 @@ class FeatureStore:
         count = int(np.prod(spec["shape"]))
         flat = memmap[offset : offset + count]
         return np.array(flat).reshape(spec["shape"])
+
+    def _read_time(self, spec: dict, t: int, dtype: np.dtype) -> np.ndarray:
+        """Read one timestep without pulling the rest of the episode off disk."""
+        shape = tuple(int(x) for x in spec["shape"])
+        if t < 0 or t >= shape[0]:
+            raise IndexError(f"timestep {t} outside episode length {shape[0]}")
+        stride = int(np.prod(shape[1:], dtype=np.int64))
+        memmap = self._open_shard(int(spec["shard"]), spec["dtype"], writable=False)
+        offset = int(spec["offset"]) + int(t) * stride
+        flat = np.array(memmap[offset : offset + stride], dtype=dtype)
+        return flat.reshape(shape[1:])
