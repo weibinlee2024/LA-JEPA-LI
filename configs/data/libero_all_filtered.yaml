@@ -1,0 +1,29 @@
+# @package data
+# The 1,789 demonstrations the success filter kept (Appendix B pipeline), with
+# the normalization statistics fitted on that same subset. Identical to
+# libero_all_nvme.yaml apart from the manifest and the statistics.
+name: libero_all
+manifest: data/libero_all/manifest_filtered.json
+feature_store: data/libero_all/features
+stats_path: data/libero_all/stats_filtered.pt
+cameras: [agentview, wrist]
+eligible_cameras: [0, 1]
+action_dim: 7
+proprio_dim: 8
+image_size: 256
+vertical_fov_deg: 45.0
+temporal_encoding: tube_motion
+lazy_hdf5: true
+validate_features: true
+reduction: mean_pool
+reduction_factors: [2, 2]
+reduction_in_store: true
+global_batch_size: 128
+normalized_clamp: null
+gripper_indices: []
+suite_max_steps: [220, 280, 300, 520]
+execute_steps: 10
+lora_blocks_by_size:
+  s: 8
+  b: 8
+  l: 24
