@@ -30,14 +30,25 @@ def main() -> None:
     parser.add_argument("--gripper-indices", default="")
     parser.add_argument("--clamp", type=float, default=None)
     parser.add_argument("--variance-windows", type=int, default=64)
+    parser.add_argument(
+        "--feature-stride",
+        type=int,
+        default=1,
+        help="sample one timestamp every N frames for feature moments",
+    )
     args = parser.parse_args()
+    if args.feature_stride < 1:
+        raise ValueError("--feature-stride must be >= 1")
     manifest = json.loads(Path(args.manifest).read_text())
     root = Path(args.manifest).parent
     actions, states = [], []
-    for episode in manifest["episodes"]:
+    episodes = manifest["episodes"]
+    for index, episode in enumerate(episodes, start=1):
         arrays = load_episode_arrays(root, episode)
         actions.append(np.asarray(arrays["actions"], dtype=np.float32))
         states.append(np.asarray(arrays["states"], dtype=np.float32))
+        if index == 1 or index % 50 == 0 or index == len(episodes):
+            print(f"actions {index}/{len(episodes)}", flush=True)
     gripper = [int(part) for part in args.gripper_indices.split(",") if part != ""]
     action_norm = fit_percentile(np.concatenate(actions, axis=0), gripper, args.clamp)
     state_norm = fit_percentile(np.concatenate(states, axis=0), gripper, args.clamp)
@@ -46,15 +57,27 @@ def main() -> None:
     obs_moments, fut_moments = ChannelMoments(dim), ChannelMoments(dim)
     cameras = store.meta["cameras"]
     windows = {camera: [] for camera in cameras}
-    for episode_id in store.episode_ids():
+    wanted = {episode["id"] for episode in manifest["episodes"]}
+    missing = sorted(wanted.difference(store.episode_ids()))
+    if missing:
+        raise KeyError(f"{len(missing)} manifest episodes are absent from the feature store, first {missing[0]}")
+    feature_ids = [episode_id for episode_id in store.episode_ids() if episode_id in wanted]
+    for index, episode_id in enumerate(feature_ids, start=1):
         length = store.length(episode_id)
-        for t in range(length):
+        timesteps = range(0, length, args.feature_stride)
+        for t in timesteps:
             for camera in cameras:
                 obs_moments.update(store.read_obs(episode_id, camera, t))
                 future = store.read_future(episode_id, camera, t)
                 fut_moments.update(future)
                 if len(windows[camera]) < args.variance_windows:
                     windows[camera].append(future)
+        if index == 1 or index % 20 == 0 or index == len(feature_ids):
+            print(
+                f"features {index}/{len(feature_ids)} "
+                f"(stride {args.feature_stride})",
+                flush=True,
+            )
     obs_mean, obs_std = obs_moments.mean_std()
     fut_mean, fut_std = fut_moments.mean_std()
     per_camera = []
