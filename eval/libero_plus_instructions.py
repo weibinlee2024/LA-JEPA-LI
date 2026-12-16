@@ -18,7 +18,7 @@ import json
 import re
 from pathlib import Path
 
-LANGUAGE_CATEGORIES = {"language", "lang", "instruction"}
+LANGUAGE_CATEGORIES = {"language", "lang", "instruction", "language instructions"}
 
 # Trailing parameter fragments appended by the released evaluator.
 _SUFFIX = re.compile(
@@ -26,6 +26,8 @@ _SUFFIX = re.compile(
     r"\s+view(?:\s+-?\d+(?:\.\d+)?){1,8}"
     r"|\s+initstate\s+\d+"
     r"|\s+init_state\s+\d+"
+    r"|\s+tb\s+\d+"
+    r"|\s+add\s+-?\d+(?:\.\d+)?"
     r"|\s+light\s+\d+"
     r"|\s+noise(?:\s+-?\d+(?:\.\d+)?){1,6}"
     r"|\s+background\s+\S+"
