@@ -1,8 +1,8 @@
 # @package data
-name: libero
-manifest: data/libero/manifest.json
+name: libero_spatial
+manifest: data/libero/manifest_spatial.json
 feature_store: data/libero/features
-stats_path: data/libero/stats.pt
+stats_path: data/libero/stats_spatial.pt
 cameras: [agentview, wrist]
 eligible_cameras: [0, 1]
 action_dim: 7
@@ -10,6 +10,8 @@ proprio_dim: 8
 image_size: 256
 vertical_fov_deg: 45.0
 temporal_encoding: tube_motion
+lazy_hdf5: true
+validate_features: true
 reduction: mean_pool
 reduction_factors: [2, 2]
 reduction_in_store: true
