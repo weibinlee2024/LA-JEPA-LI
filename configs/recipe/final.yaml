@@ -1,6 +1,45 @@
 # @package recipe
 name: final
 predict_future: true
+future_loss_weight: 1.0
+action_loss_weight: 1.0
+freeze_world: false
+freeze_action: false
+world_qk_norm: false
+world_qk_scale: 1.0
+world_attn_scale: false
+world_residual_norm: false
+# Initial value of the residual RMSNorm gates that world_residual_norm creates.
+# 0.0 leaves the residual untouched until trained; 1.0 forces it through RMSNorm
+# at every block, which bounds the residual norm outright.
+world_residual_gate_init: 0.0
+# FinalHead's LayerNorm makes the future loss invariant to the residual scale, so
+# a growing future stream costs the model nothing and nothing restores it. false
+# removes that norm and makes the loss scale-sensitive again.
+world_head_norm: true
+# Cap on the World DiT timestep embedding's per-token L2 norm. That embedding is
+# the single knob that scales every block's AdaLN at once, and its gain grew 8x
+# on the failed joint run while its weight Frobenius norm moved 3%, so weight
+# decay could not restrain it. null leaves it unbounded (paper behaviour).
+world_time_norm_bound: null
+# Per-token ceiling on the World DiT residual streams. The future residual stream
+# grew from 80 to 1129 on the 30k joint run while the future loss moved 0.93 to
+# 1.02, because FinalHead normalises its input and every sublayer reads through
+# an affine-free LayerNorm, so nothing downstream can see the scale. Capping the
+# stream is the identity below the cap and bounds it outright above. null leaves
+# it unbounded (paper behaviour).
+world_stream_norm_cap: null
+# Soft ceiling on the World DiT's AdaLN shift/scale/gate. Without it the future
+# stream's modulation grew to 105 on the 30k joint run while the observation
+# stream stayed at 0.71, because FinalHead normalizes its input and so the future
+# loss supplies no restoring force. 8.0 moves the 30k future loss by +0.07% and
+# the future residual norm by -0.9%. Set to null for the unbounded behaviour.
+world_modulation_bound: 8.0
+world_only: false
+# Squared-error threshold above which the loss turns linear (Huber). null keeps
+# the plain MSE of the paper's Eq. (2).
+future_loss_clamp: null
+action_loss_clamp: null
 online_obs_encoder: true
 augment: true
 camera_dropout: 0.1
