@@ -3,13 +3,13 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "la-jepa-li"
+name = "la-jepa-li03"
 version = "0.1.0"
-description = "LA-JEPA-LI: independent reproduction of La-JEPA for LIBERO / LIBERO-Plus / RoboTwin"
+description = "LA-JEPA-LI03: independent reproduction of La-JEPA for LIBERO / LIBERO-Plus / RoboTwin"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "LA-JEPA-LI Authors" }]
+authors = [{ name = "LA-JEPA-LI03 Authors" }]
 keywords = [
   "la-jepa",
   "world-models",
@@ -43,7 +43,6 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/LA-JEPA-LI/LA-JEPA-LI"
 Paper = "https://arxiv.org/abs/2611.08156"
 
 [tool.setuptools.packages.find]

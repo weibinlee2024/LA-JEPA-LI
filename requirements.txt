@@ -1,4 +1,4 @@
-# Core training / feature-precompute stack used by LA-JEPA-LI.
+# Core training / feature-precompute stack used by LA-JEPA-LI03.
 # Install the matching CUDA build of torch for your machine first, e.g.:
 #   pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
 torch>=2.2
