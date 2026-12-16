@@ -7,15 +7,42 @@ defaults:
 
 output_dir: runs/lajepa/${data.name}_${model.name}_${recipe.name}
 seed: 42
+data_seed: 42
 max_steps: 150000
+schedule_steps: null
 batch_size: 32
 num_workers: 8
+prefetch_factor: 4
 resume: null
+load_optimizer: true
 log_every: 10
 save_every: 5000
 learning_rate: 5.0e-4
 weight_decay: 0.01
 max_grad_norm: 1.0
+optimizer_eps: 1.0e-6
+skip_future_loss: 2.5
+skip_action_loss: 0.5
+max_skip_streak: 2
+finite_check_every: 100
+log_grad_threshold: 0.5
+skip_grad_norm: 1.0
+max_grad_large_streak: 2
+future_stop_mean: 1.15
+future_stop_window: 500
+# The fuse only fires once the window mean has first come down to
+# future_stop_mean (or after this many steps, when > 0), so a run that starts
+# from scratch is not stopped during its initial descent.
+future_stop_arm_after: 0
+# The future loss is invariant to the future residual scale because FinalHead
+# normalizes it, so a runaway never appears there. These two quantities do.
+# fut_mod is the raw AdaLN output before world_modulation_bound, so it keeps
+# reporting drift after the bound caps the effect. Measured: 5.2 at the healthy
+# 30k joint checkpoint, 249 at the diverged pilotA checkpoint.
+world_monitor_every: 50
+world_fut_norm_warn: 400.0
+world_mod_warn: 20.0
+world_stop_fut_norm: 0.0
 mixed_precision: bf16
 
 hydra:
