@@ -16,14 +16,20 @@ import torch.nn as nn
 from lajepa.flow_matching import euler_step, interpolate, masked_mse, sample_noise, sample_tau, velocity_target
 from lajepa.models.action_dit import ActionDiT
 from lajepa.models.encoders import ConditionProjector, ObservationEncoder
+from lajepa.models.layers import bounded_squared_error, clip_token_norm
 from lajepa.models.world_dit import CameraSlice, WorldDiT
 
 
-def _sliced_mse(preds: list[torch.Tensor], targets: list[torch.Tensor], slices: list[CameraSlice]) -> torch.Tensor:
+def _sliced_mse(
+    preds: list[torch.Tensor],
+    targets: list[torch.Tensor],
+    slices: list[CameraSlice],
+    max_error: float | None = None,
+) -> torch.Tensor:
     numerator = preds[0].new_zeros(())
     denominator = preds[0].new_zeros(())
     for pred, target, item in zip(preds, targets, slices):
-        error = (pred - target).pow(2)
+        error = bounded_squared_error(pred, target, max_error)
         weight = item.keep.to(dtype=error.dtype).unsqueeze(-1)
         numerator = numerator + (error * weight).sum()
         denominator = denominator + weight.sum() * pred.shape[-1]
@@ -82,6 +88,18 @@ class LaJEPA(nn.Module):
         predict_future: bool = True,
         future_loss_weight: float = 1.0,
         action_loss_weight: float = 1.0,
+        future_loss_clamp: float | None = None,
+        action_loss_clamp: float | None = None,
+        world_qk_norm: bool = False,
+        world_qk_scale: float = 1.0,
+        world_attn_scale: bool = False,
+        world_residual_norm: bool = False,
+        world_residual_gate_init: float = 0.0,
+        world_modulation_bound: float | None = None,
+        world_stream_norm_cap: float | None = None,
+        world_head_norm: bool = True,
+        world_time_norm_bound: float | None = None,
+        world_only: bool = False,
         gradient_checkpointing: bool = False,
         obs_encoder: ObservationEncoder | None = None,
     ):
@@ -95,11 +113,30 @@ class LaJEPA(nn.Module):
         self.predict_future = predict_future
         self.future_loss_weight = future_loss_weight
         self.action_loss_weight = action_loss_weight
+        self.future_loss_clamp = future_loss_clamp
+        self.action_loss_clamp = action_loss_clamp
+        self.world_only = world_only
+        self.world_time_norm_bound = None if world_time_norm_bound is None else float(world_time_norm_bound)
         self.gradient_checkpointing = gradient_checkpointing
         self.feat_norm = FeatureNorm(feature_dim, num_cameras)
         self.condition = ConditionProjector(text_dim, proprio_dim, hidden_dim)
         self.world = WorldDiT(
-            hidden_dim, depth, num_heads, mlp_ratio, feature_dim, num_cameras, factors, reduction
+            hidden_dim,
+            depth,
+            num_heads,
+            mlp_ratio,
+            feature_dim,
+            num_cameras,
+            factors,
+            reduction,
+            qk_norm=world_qk_norm,
+            qk_scale=world_qk_scale,
+            attn_scale=world_attn_scale,
+            residual_norm=world_residual_norm,
+            residual_gate_init=world_residual_gate_init,
+            modulation_bound=world_modulation_bound,
+            stream_norm_cap=world_stream_norm_cap,
+            head_norm=world_head_norm,
         )
         self.action = ActionDiT(hidden_dim, depth, num_heads, mlp_ratio, action_dim, horizon)
         if len(self.world.blocks) != len(self.action.blocks):
@@ -113,8 +150,6 @@ class LaJEPA(nn.Module):
         obs = self._normalize_obs(self._observation_features(batch))
         batch_size = obs.shape[0]
         device = obs.device
-        if tau_a is None:
-            tau_a = sample_tau(batch_size, device)
         cond, cond_keep = self._condition(batch)
         cam_keep = batch.get("cam_keep")
         obs_slices, obs_keep, obs_cos, obs_sin = self.world.pack(obs, t0=0, cam_keep=cam_keep, grid_mask=None)
@@ -139,28 +174,41 @@ class LaJEPA(nn.Module):
             h_fut, fut_keep, fut_cos, fut_sin = self._empty_future(h_obs)
             future_slices = []
 
-        actions = batch["actions"]
-        action_noise = sample_noise(actions.shape, device, dtype=actions.dtype)
-        action_target = velocity_target(actions, action_noise)
-        noisy_actions = interpolate(actions, action_noise, tau_a)
-        h_act = self.action.embed(noisy_actions)
-        act_keep = batch.get("action_mask")
-        if act_keep is None:
-            act_keep = torch.ones(actions.shape[:2], dtype=torch.bool, device=device)
-
-        t_world = self.world.time(tau_f)
-        t_action = self.action.time(tau_a)
-        h_obs, h_fut, h_act = self._layers(
-            h_obs, h_fut, h_act, cond, cond_keep, t_world, t_action,
-            obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep, act_keep,
-        )
-        action_pred = self.action.head(h_act, t_action)
-        action_loss = masked_mse(action_pred, action_target, act_keep)
-        if self.predict_future and future_slices:
-            future_pred = self.world.predict(h_fut, t_world, future_slices)
-            future_loss = _sliced_mse(future_pred, future_targets, future_slices)
+        # The observation stream reads each block's ``obs_mod`` constant, so no
+        # observation timestep is needed. ``tau_ctx`` no longer affects the
+        # cached observation keys, which makes training and inference identical.
+        t_fut = self.world.time(tau_f) if self.predict_future else None
+        if t_fut is not None:
+            t_fut = clip_token_norm(t_fut, self.world_time_norm_bound)
+        if self.world_only:
+            h_obs, h_fut = self._world_layers(
+                h_obs, h_fut, cond, cond_keep, None, t_fut,
+                obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep,
+            )
+            action_loss = h_obs.sum() * 0.0
         else:
-            future_loss = action_pred.sum() * 0.0
+            if tau_a is None:
+                tau_a = sample_tau(batch_size, device)
+            actions = batch["actions"]
+            action_noise = sample_noise(actions.shape, device, dtype=actions.dtype)
+            action_target = velocity_target(actions, action_noise)
+            noisy_actions = interpolate(actions, action_noise, tau_a)
+            h_act = self.action.embed(noisy_actions)
+            act_keep = batch.get("action_mask")
+            if act_keep is None:
+                act_keep = torch.ones(actions.shape[:2], dtype=torch.bool, device=device)
+            t_action = self.action.time(tau_a)
+            h_obs, h_fut, h_act = self._layers(
+                h_obs, h_fut, h_act, cond, cond_keep, None, t_fut, t_action,
+                obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep, act_keep,
+            )
+            action_pred = self.action.head(h_act, t_action)
+            action_loss = masked_mse(action_pred, action_target, act_keep, self.action_loss_clamp)
+        if self.predict_future and future_slices:
+            future_pred = self.world.predict(h_fut, t_fut, future_slices)
+            future_loss = _sliced_mse(future_pred, future_targets, future_slices, self.future_loss_clamp)
+        else:
+            future_loss = h_obs.sum() * 0.0
         loss = self.action_loss_weight * action_loss + self.future_loss_weight * future_loss
         return {
             "loss": loss,
@@ -201,12 +249,10 @@ class LaJEPA(nn.Module):
         slices, obs_keep, obs_cos, obs_sin = self.world.pack(obs, t0=0, cam_keep=cam_keep, grid_mask=None)
         h_obs = self.world.project(slices, self.world.obs_type)
         h_fut, fut_keep, fut_cos, fut_sin = self._empty_future(h_obs)
-        tau = obs.new_full((obs.shape[0],), float(tau_ctx))
-        t_world = self.world.time(tau)
         cache = []
         for block in self.world.blocks:
             h_obs, h_fut, k_obs, v_obs = block(
-                h_obs, h_fut, cond, cond_keep, t_world, obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep
+                h_obs, h_fut, cond, cond_keep, None, obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep
             )
             cache.append((k_obs, v_obs))
         return cache, cond, cond_keep, obs_keep
@@ -223,35 +269,51 @@ class LaJEPA(nn.Module):
         return self.action.head(h_act, t_action)
 
     def _layers(
-        self, h_obs, h_fut, h_act, cond, cond_keep, t_world, t_action,
+        self, h_obs, h_fut, h_act, cond, cond_keep, t_world, t_fut, t_action,
         obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep, act_keep,
     ):
+        # ``t_world`` is unused; the observation stream reads ``obs_mod``.
         act_cos, act_sin = self.action.rope(h_act.device, h_act.dtype)
         for index, (world_block, action_block) in enumerate(zip(self.world.blocks, self.action.blocks)):
             if self.gradient_checkpointing and self.training:
                 h_obs, h_fut, h_act = checkpoint(
                     self._checkpoint_layer,
-                    h_obs, h_fut, h_act, cond, cond_keep, t_world, t_action,
+                    h_obs, h_fut, h_act, cond, cond_keep, t_world, t_fut, t_action,
                     obs_cos, obs_sin, fut_cos, fut_sin, act_cos, act_sin,
                     obs_keep, fut_keep, act_keep, torch.tensor(index, device=h_obs.device),
                     use_reentrant=False,
                 )
             else:
                 h_obs, h_fut, k_obs, v_obs = world_block(
-                    h_obs, h_fut, cond, cond_keep, t_world, obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep
+                    h_obs, h_fut, cond, cond_keep, t_world, obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep,
+                    t_emb_fut=t_fut,
                 )
                 h_act = action_block(
                     h_act, k_obs, v_obs, cond, cond_keep, t_action, act_cos, act_sin, obs_keep, act_keep
                 )
         return h_obs, h_fut, h_act
 
+    def _world_layers(
+        self, h_obs, h_fut, cond, cond_keep, t_obs, t_fut,
+        obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep,
+    ):
+        # ``t_obs`` is unused; the observation stream reads ``obs_mod``.
+        for world_block in self.world.blocks:
+            h_obs, h_fut, k_obs, v_obs = world_block(
+                h_obs, h_fut, cond, cond_keep, t_obs,
+                obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep,
+                t_emb_fut=t_fut,
+            )
+        return h_obs, h_fut
+
     def _checkpoint_layer(
-        self, h_obs, h_fut, h_act, cond, cond_keep, t_world, t_action,
+        self, h_obs, h_fut, h_act, cond, cond_keep, t_world, t_fut, t_action,
         obs_cos, obs_sin, fut_cos, fut_sin, act_cos, act_sin, obs_keep, fut_keep, act_keep, index,
     ):
         layer = int(index.item())
         h_obs, h_fut, k_obs, v_obs = self.world.blocks[layer](
-            h_obs, h_fut, cond, cond_keep, t_world, obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep
+            h_obs, h_fut, cond, cond_keep, t_world, obs_cos, obs_sin, fut_cos, fut_sin, obs_keep, fut_keep,
+            t_emb_fut=t_fut,
         )
         h_act = self.action.blocks[layer](
             h_act, k_obs, v_obs, cond, cond_keep, t_action, act_cos, act_sin, obs_keep, act_keep

@@ -19,7 +19,9 @@ from lajepa.models.layers import (
     GatedMLP,
     SelfAttention,
     TimeEmbedder,
+    clip_token_norm,
     modulate,
+    soft_clip,
 )
 from lajepa.models.masking import attend_future, attend_obs
 from lajepa.models.rope import apply_rope, grid_coords
@@ -50,15 +52,67 @@ def input_dim(mode: str, feature_dim: int, factor: int) -> int:
 
 
 class WorldBlock(nn.Module):
-    def __init__(self, hidden_dim: int, num_heads: int, mlp_ratio: float):
+    def __init__(
+        self,
+        hidden_dim: int,
+        num_heads: int,
+        mlp_ratio: float,
+        qk_norm: bool = False,
+        qk_scale: float = 1.0,
+        attn_scale: bool = False,
+        residual_norm: bool = False,
+        residual_gate_init: float = 0.0,
+        modulation_bound: float | None = None,
+        stream_norm_cap: float | None = None,
+    ):
         super().__init__()
         self.norm1 = nn.LayerNorm(hidden_dim, elementwise_affine=False, eps=1e-6)
-        self.attn = SelfAttention(hidden_dim, num_heads)
+        self.attn = SelfAttention(
+            hidden_dim,
+            num_heads,
+            qk_norm=qk_norm,
+            qk_scale=qk_scale,
+            attn_scale=attn_scale,
+        )
         self.norm_cross = nn.LayerNorm(hidden_dim, elementwise_affine=False, eps=1e-6)
-        self.cross = CrossAttention(hidden_dim, num_heads)
+        self.cross = CrossAttention(
+            hidden_dim,
+            num_heads,
+            qk_norm=qk_norm,
+            qk_scale=qk_scale,
+            attn_scale=attn_scale,
+        )
         self.norm2 = nn.LayerNorm(hidden_dim, elementwise_affine=False, eps=1e-6)
         self.mlp = GatedMLP(hidden_dim, mlp_ratio)
         self.ada = AdaLNZero(hidden_dim, chunks=6)
+        # The observation stream is conditioned on a constant timestep, so its
+        # AdaLN output is a constant vector. Holding it as a parameter rather than
+        # recomputing ``ada(world.time(0))`` keeps the future loss from growing the
+        # tau-dependent subspace of the shared weight. Measured on the 30k joint
+        # checkpoint: with one shared ``ada`` the future branch reached scale 105
+        # while the observation branch stayed at 0.71, because the tau=0 embedding
+        # is nearly orthogonal to the tau>0 curve. ``ada`` now serves the future
+        # stream only; ``obs_mod`` is derived exactly from old checkpoints by
+        # ``lajepa.checkpoint.migrate_obs_modulation``.
+        self.obs_mod = nn.Parameter(torch.zeros(6, hidden_dim))
+        self.modulation_bound = None if modulation_bound is None else float(modulation_bound)
+        # Per-token ceiling on the residual streams. The future loss is invariant
+        # to this scale because FinalHead normalises its input, and every sublayer
+        # reads its input through an affine-free LayerNorm, so the ceiling is
+        # exactly the identity below it and bounds the stream outright above it.
+        self.stream_norm_cap = None if stream_norm_cap is None else float(stream_norm_cap)
+        self.residual_norm = residual_norm
+        if residual_norm:
+            self.norm_obs_out = nn.RMSNorm(hidden_dim, elementwise_affine=False)
+            self.norm_fut_out = nn.RMSNorm(hidden_dim, elementwise_affine=False)
+            gate = torch.full((hidden_dim,), float(residual_gate_init))
+            self.residual_gate_obs = nn.Parameter(gate.clone())
+            self.residual_gate_fut = nn.Parameter(gate.clone())
+
+    def _modulation(self, chunks: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+        if self.modulation_bound is None:
+            return chunks
+        return tuple(soft_clip(chunk, self.modulation_bound) for chunk in chunks)
 
     def forward(
         self,
@@ -66,35 +120,58 @@ class WorldBlock(nn.Module):
         h_fut: torch.Tensor,
         cond: torch.Tensor,
         cond_keep: torch.Tensor | None,
-        t_emb: torch.Tensor,
+        t_emb: torch.Tensor | None,
         obs_cos: torch.Tensor,
         obs_sin: torch.Tensor,
         fut_cos: torch.Tensor,
         fut_sin: torch.Tensor,
         obs_keep: torch.Tensor | None,
         fut_keep: torch.Tensor | None,
+        t_emb_fut: torch.Tensor | None = None,
     ):
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.ada(t_emb)
+        # ``t_emb`` is the observation-stream timestep. It is accepted for
+        # call-site compatibility and ignored: the observation stream reads
+        # ``obs_mod``, so ``tau_ctx`` can no longer change the observation keys
+        # the Action DiT caches. That makes training and inference identical.
+        has_future = h_fut.shape[1] > 0
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self._modulation(
+            self.obs_mod.unsqueeze(0).unbind(dim=1)
+        )
+        fut_chunks = None
+        if has_future:
+            t_fut = t_emb_fut if t_emb_fut is not None else t_emb
+            if t_fut is None:
+                raise ValueError("future tokens need a timestep embedding")
+            fut_chunks = self._modulation(self.ada(t_fut))
 
-        def project(h, cos, sin):
-            q, k, v = self.attn.project(modulate(self.norm1(h), shift_msa, scale_msa))
+        def project(h, cos, sin, shift, scale):
+            q, k, v = self.attn.project(modulate(self.norm1(h), shift, scale))
             return apply_rope(q, cos, sin), apply_rope(k, cos, sin), v
 
-        q_obs, k_obs, v_obs = project(h_obs, obs_cos, obs_sin)
+        q_obs, k_obs, v_obs = project(h_obs, obs_cos, obs_sin, shift_msa, scale_msa)
         h_obs = h_obs + gate_msa.unsqueeze(1) * self.attn.combine(attend_obs(q_obs, k_obs, v_obs, obs_keep))
-        if h_fut.shape[1] > 0:
-            q_fut, k_fut, v_fut = project(h_fut, fut_cos, fut_sin)
+        if has_future:
+            shift_msa_f, scale_msa_f, gate_msa_f, shift_mlp_f, scale_mlp_f, gate_mlp_f = fut_chunks
+            q_fut, k_fut, v_fut = project(h_fut, fut_cos, fut_sin, shift_msa_f, scale_msa_f)
             mixed = attend_future(q_fut, k_obs, v_obs, k_fut, v_fut, obs_keep, fut_keep)
-            h_fut = h_fut + gate_msa.unsqueeze(1) * self.attn.combine(mixed)
+            h_fut = h_fut + gate_msa_f.unsqueeze(1) * self.attn.combine(mixed)
         h_obs = h_obs + self.cross(self.norm_cross(h_obs), cond, cond_keep)
         h_obs = h_obs + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(h_obs), shift_mlp, scale_mlp))
-        if h_fut.shape[1] > 0:
+        if has_future:
             h_fut = h_fut + self.cross(self.norm_cross(h_fut), cond, cond_keep)
-            h_fut = h_fut + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(h_fut), shift_mlp, scale_mlp))
+            h_fut = h_fut + gate_mlp_f.unsqueeze(1) * self.mlp(modulate(self.norm2(h_fut), shift_mlp_f, scale_mlp_f))
         if obs_keep is not None:
             h_obs = h_obs * obs_keep.unsqueeze(-1).to(dtype=h_obs.dtype)
-        if fut_keep is not None and h_fut.shape[1] > 0:
+        if fut_keep is not None and has_future:
             h_fut = h_fut * fut_keep.unsqueeze(-1).to(dtype=h_fut.dtype)
+        if self.stream_norm_cap is not None:
+            h_obs = clip_token_norm(h_obs, self.stream_norm_cap)
+            if has_future:
+                h_fut = clip_token_norm(h_fut, self.stream_norm_cap)
+        if self.residual_norm:
+            h_obs = h_obs + self.residual_gate_obs * (self.norm_obs_out(h_obs) - h_obs)
+            if has_future:
+                h_fut = h_fut + self.residual_gate_fut * (self.norm_fut_out(h_fut) - h_fut)
         return h_obs, h_fut, k_obs, v_obs
 
 
@@ -118,6 +195,14 @@ class WorldDiT(nn.Module):
         num_cameras: int,
         factors: list[int],
         reduction: str,
+        qk_norm: bool = False,
+        qk_scale: float = 1.0,
+        attn_scale: bool = False,
+        residual_norm: bool = False,
+        residual_gate_init: float = 0.0,
+        modulation_bound: float | None = None,
+        stream_norm_cap: float | None = None,
+        head_norm: bool = True,
     ):
         super().__init__()
         if len(factors) != num_cameras:
@@ -130,7 +215,7 @@ class WorldDiT(nn.Module):
         self.reduction = reduction
         dims = sorted({input_dim(reduction, feature_dim, factor) for factor in self.factors})
         self.in_proj = nn.ModuleDict({str(dim): nn.Linear(dim, hidden_dim) for dim in dims})
-        self.out_proj = nn.ModuleDict({str(dim): FinalHead(hidden_dim, dim) for dim in dims})
+        self.out_proj = nn.ModuleDict({str(dim): FinalHead(hidden_dim, dim, use_norm=head_norm) for dim in dims})
         self.cam_embed = nn.Parameter(torch.zeros(num_cameras, hidden_dim))
         self.obs_type = nn.Parameter(torch.zeros(1, 1, hidden_dim))
         self.fut_type = nn.Parameter(torch.zeros(1, 1, hidden_dim))
@@ -138,7 +223,23 @@ class WorldDiT(nn.Module):
         nn.init.normal_(self.obs_type, std=0.02)
         nn.init.normal_(self.fut_type, std=0.02)
         self.time = TimeEmbedder(hidden_dim)
-        self.blocks = nn.ModuleList([WorldBlock(hidden_dim, num_heads, mlp_ratio) for _ in range(depth)])
+        self.blocks = nn.ModuleList(
+            [
+                WorldBlock(
+                    hidden_dim,
+                    num_heads,
+                    mlp_ratio,
+                    qk_norm=qk_norm,
+                    qk_scale=qk_scale,
+                    attn_scale=attn_scale,
+                    residual_norm=residual_norm,
+                    residual_gate_init=residual_gate_init,
+                    modulation_bound=modulation_bound,
+                    stream_norm_cap=stream_norm_cap,
+                )
+                for _ in range(depth)
+            ]
+        )
 
     def pack(
         self,
