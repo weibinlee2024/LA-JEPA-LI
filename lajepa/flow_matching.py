@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import torch
 
+from lajepa.models.layers import bounded_squared_error
+
 
 def sample_tau(batch: int, device: torch.device, generator: torch.Generator | None = None) -> torch.Tensor:
     return torch.rand(batch, device=device, generator=generator)
@@ -38,13 +40,20 @@ def velocity_target(data: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
     return data - noise
 
 
-def masked_mse(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+def masked_mse(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor | None,
+    max_error: float | None = None,
+) -> torch.Tensor:
     """Mean squared error averaged over supervised scalar elements.
 
     ``mask`` is bool ``[B, S]`` (True = supervise). An all-false mask yields a
     zero loss that stays connected to ``pred`` so DDP still sees the tensor.
+    ``max_error`` keeps the plain squared error below that threshold and turns
+    it linear above, so large residuals still produce a bounded gradient.
     """
-    err = (pred - target).pow(2)
+    err = bounded_squared_error(pred, target, max_error)
     if mask is None:
         return err.mean()
     weight = mask.to(dtype=err.dtype).unsqueeze(-1)

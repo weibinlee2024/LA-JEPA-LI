@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from lajepa.checkpoint import migrate_obs_modulation
 from lajepa.data.normalize import PercentileNormalizer
 from lajepa.models.lajepa import LaJEPA
 from lajepa.train import build_model
@@ -49,12 +50,18 @@ class LaJEPAPolicy:
 
         cfg = OmegaConf.create(payload["config"])
         model = build_model(cfg)
-        state = payload["model"]
+        # Checkpoints written before the observation modulation was decoupled
+        # carry no obs_mod; it is derived from ada.proj(world.time(0)) here.
+        state = dict(payload["model"])
+        migrate_obs_modulation(state, model)
         model.load_state_dict(state)
         if use_ema and payload.get("ema"):
-            for name, param in model.named_parameters():
-                if name in payload["ema"]:
-                    param.copy_(payload["ema"][name].to(dtype=param.dtype))
+            ema_state = dict(payload["ema"])
+            migrate_obs_modulation(ema_state, model)
+            with torch.no_grad():
+                for name, param in model.named_parameters():
+                    if name in ema_state:
+                        param.copy_(ema_state[name].to(dtype=param.dtype))
         stats = payload["stats"]
         if "features" in stats:
             model.feat_norm.load_stats(stats["features"])

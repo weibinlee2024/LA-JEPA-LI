@@ -26,8 +26,11 @@ class ModelEMA:
         for name, param in model.named_parameters():
             if name not in self.shadow:
                 continue
+            value = param.detach().float()
+            if not bool(torch.isfinite(value).all()):
+                continue
             shadow = self.shadow[name]
-            shadow.mul_(self.decay).add_(param.detach().float(), alpha=one_minus)
+            shadow.mul_(self.decay).add_(value, alpha=one_minus)
 
     def state_dict(self) -> dict[str, torch.Tensor]:
         return {key: value.clone() for key, value in self.shadow.items()}
